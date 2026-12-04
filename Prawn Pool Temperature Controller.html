@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Prawn Pool Temperature Controller</title>
+<style>
+:root{--bg:#eef1f5;--fg:#1c2430;--muted:#5b6675;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#141a22;--fg:#e6ebf2;--muted:#93a0b2}}
+:root[data-theme="dark"]{--bg:#141a22;--fg:#e6ebf2;--muted:#93a0b2}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,"Segoe UI",sans-serif;overflow:hidden}
+#c{display:block;width:100%;height:100%;touch-action:none;cursor:grab}
+.hud{position:fixed;left:16px;top:calc(env(safe-area-inset-top,0px) + 12px);pointer-events:none}
+.hud h1{font-size:18px;margin:0 0 4px}
+.hud p{font-size:13px;margin:0;color:var(--muted)}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div class="hud"><h1>Prawn Pool Temperature Controller</h1><p>Tap keys to set desired temp (20–40 °C) then OK · tap the breaker or the plug · drag to rotate · WASD to move (Q/E down/up, Shift fast)</p><p>Blue tube: pool → pump → box · Red tube: box → pool · Orange wires: power · Green wire: temp sensor</p></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+(function(){
+var canvas=document.getElementById('c');
+var renderer=new THREE.WebGLRenderer({canvas:canvas,antialias:true,alpha:true});
+renderer.setPixelRatio(Math.min(devicePixelRatio,2));
+var scene=new THREE.Scene();
+var camera=new THREE.PerspectiveCamera(40,1,0.1,100);
+
+scene.add(new THREE.HemisphereLight(0xffffff,0x556070,0.9));
+var key=new THREE.DirectionalLight(0xffffff,0.8);key.position.set(4,6,5);scene.add(key);
+
+// Rectangular box: width 4 (x), height 5 (y), depth 1.6 (z)
+var W=4,H=5,D=1.6;
+var box=new THREE.Mesh(
+  new THREE.BoxGeometry(W,H,D),
+  new THREE.MeshStandardMaterial({color:0x8d98a6,metalness:0.55,roughness:0.45})
+);
+var edges=new THREE.LineSegments(
+  new THREE.EdgesGeometry(box.geometry),
+  new THREE.LineBasicMaterial({color:0x2b3441})
+);
+var group=new THREE.Group();group.add(box);group.add(edges);scene.add(group);group.position.y=1.6;
+
+var front=D/2,RATED=3000,TMIN=20,TMAX=40,AMBIENT=24,HEAT_RATE=0.12,HYST=0.3,TX=0.9,LIFT=1.6,on=true,setpoint=null,curTemp=25,heater=false,drawW=0,buf='';
+function tex(w,h,draw){var c=document.createElement('canvas');c.width=w;c.height=h;var x=c.getContext('2d');draw(x,w,h);var t=new THREE.CanvasTexture(c);t.anisotropy=4;return {tex:t,ctx:x,w:w,h:h}}
+function std(c){return new THREE.MeshStandardMaterial({color:c,roughness:0.5,metalness:0.1})}
+
+// 1. Display (upper center)
+var dsp=tex(600,200,function(){});
+var bezel=new THREE.Mesh(new THREE.BoxGeometry(3.2,1.2,0.1),std(0x1d232c));
+bezel.position.set(0,1.75,front+0.05);group.add(bezel);
+var screen=new THREE.Mesh(new THREE.PlaneGeometry(3,1),new THREE.MeshBasicMaterial({map:dsp.tex}));
+screen.position.set(0,1.75,front+0.101);group.add(screen);
+function drawDisplay(){
+  var x=dsp.ctx,live=on&&plugged;
+  x.fillStyle=live?'#0f2a1a':'#0a0d0b';x.fillRect(0,0,600,200);
+  x.textBaseline='middle';
+  var main=live?'#5dff9a':'#5d6b62';
+  var sp=buf!==''?buf+'_':(setpoint===null?'--':setpoint.toFixed(1));
+  x.fillStyle=main;
+  x.textAlign='left';x.font='22px monospace';
+  x.fillText('DESIRED',24,30);x.fillText('CURRENT',24,78);x.fillText('POWER',24,126);
+  x.textAlign='right';x.font='bold 36px monospace';
+  x.fillText(sp+' °C',576,30);
+  x.fillText(curTemp.toFixed(1)+' °C',576,78);
+  x.fillStyle=(heater&&live)?'#ffb347':main;
+  x.fillText((live?drawW:0)+' W',576,126);
+  x.textAlign='center';x.font='20px monospace';
+  if(!plugged){x.fillStyle='#ff6b5e';x.fillText('NO INPUT - PLUG PULLED',300,174)}
+  else if(!on){x.fillStyle='#ff6b5e';x.fillText('BREAKER OFF - POWER CUT',300,174)}
+  else if(buf!==''){x.fillStyle='#3fbf74';x.fillText('PRESS OK TO SET ('+TMIN+'-'+TMAX+' °C)',300,174)}
+  else if(setpoint===null){x.fillStyle='#3fbf74';x.fillText('IDLE - ENTER DESIRED TEMP',300,174)}
+  else if(heater){x.fillStyle='#ffb347';x.fillText('HEATER ON - HEATING',300,174)}
+  else{x.fillStyle='#3fbf74';x.fillText('HEATER OFF - HOLDING TEMP',300,174)}
+  dsp.tex.needsUpdate=true;
+}
+
+// 2. Keypad (3x3 digits + DEL + OK)
+var keys=[],pickables=[];
+function makeKey(label,cx,cy,w,color,action){
+  var body=new THREE.Mesh(new THREE.BoxGeometry(w,0.58,0.1),std(color));
+  body.position.set(cx,cy,front+0.05);
+  body.userData={baseZ:front+0.05,press:0,action:action};
+  var t=tex(Math.round(w*200),116,function(x,cw,ch){x.fillStyle='#fff';x.font='bold '+(label.length>1?(w<0.55?34:46):70)+'px system-ui,sans-serif';x.textAlign='center';x.textBaseline='middle';x.fillText(label,cw/2,ch/2+3)});
+  var lab=new THREE.Mesh(new THREE.PlaneGeometry(w,0.58),new THREE.MeshBasicMaterial({map:t.tex,transparent:true}));
+  lab.position.z=0.051;body.add(lab);
+  group.add(body);keys.push(body);pickables.push(body);
+}
+for(var i=0;i<9;i++){(function(d){
+  makeKey(String(d),((i%3)-1)*0.72,0.75-Math.floor(i/3)*0.7,0.62,0x3a4452,function(){typeChar(String(d))});
+})(i+1)}
+function typeChar(c){
+  if(!on||!plugged)return;
+  var d=buf.indexOf('.');
+  if(c==='.'){if(d<0)buf=(buf===''?'0':buf)+'.'}
+  else if(d>=0){if(buf.length-d-1<1)buf+=c}
+  else if(buf.length<2)buf+=c;
+  drawDisplay();
+}
+makeKey('0',-0.27,-1.35,0.48,0x3a4452,function(){typeChar('0')});
+makeKey('.',0.27,-1.35,0.48,0x3a4452,function(){typeChar('.')});
+makeKey('DEL',-0.81,-1.35,0.48,0xb5532f,function(){if(!on||!plugged)return;buf=buf.slice(0,-1);drawDisplay()});
+makeKey('OK',0.81,-1.35,0.48,0x2e8b57,function(){if(!on||!plugged)return;if(buf!==''){setpoint=Math.max(TMIN,Math.min(TMAX,Math.round(parseFloat(buf)*10)/10));buf=''}drawDisplay()});
+
+// 3. Breaker (bottom left) - shuts down all power
+var brk=new THREE.Group();brk.position.set(-1.4,-2.05,front);group.add(brk);
+var plate=new THREE.Mesh(new THREE.BoxGeometry(0.8,0.6,0.06),std(0x20262e));plate.position.z=0.03;brk.add(plate);
+var slot=new THREE.Mesh(new THREE.BoxGeometry(0.2,0.4,0.02),std(0x080a0d));slot.position.z=0.065;brk.add(slot);
+var lev=new THREE.Group();lev.position.set(0,0,0.08);brk.add(lev);
+var levMat=std(0x2ecc71);
+var levMesh=new THREE.Mesh(new THREE.BoxGeometry(0.12,0.12,0.32),levMat);levMesh.position.z=0.16;lev.add(levMesh);
+var levTarget=-0.6;lev.rotation.x=levTarget;
+var bl=tex(400,200,function(){});
+var blPlane=new THREE.Mesh(new THREE.PlaneGeometry(1,0.5),new THREE.MeshBasicMaterial({map:bl.tex,transparent:true}));
+blPlane.position.set(-0.45,-2.05,front+0.005);group.add(blPlane);
+function drawBreaker(){
+  var x=bl.ctx;x.clearRect(0,0,400,200);x.textAlign='left';x.textBaseline='middle';
+  x.fillStyle='#1c2430';x.font='bold 42px system-ui,sans-serif';x.fillText('BREAKER',20,70);
+  x.fillStyle=on?'#1a9a52':'#d9382b';x.font='bold 56px system-ui,sans-serif';x.fillText(on?'ON':'OFF',20,140);
+  bl.tex.needsUpdate=true;
+}
+function toggleBreaker(){
+  on=!on;buf='';
+  levTarget=on?-0.6:0.6;levMat.color.set(on?0x2ecc71:0xe74c3c);
+  drawDisplay();drawBreaker();
+}
+plate.userData.action=toggleBreaker;levMesh.userData.action=toggleBreaker;slot.userData.action=toggleBreaker;
+pickables.push(plate,levMesh,slot);
+drawDisplay();drawBreaker();
+
+// Steel stand: box levitated above the floor, open space below for future water pipes
+var darkM=std(0x39424f);
+var steel=new THREE.MeshStandardMaterial({color:0x9aa3ad,metalness:0.8,roughness:0.35});
+function bar(w,h,d,x,y,z){var m=new THREE.Mesh(new THREE.BoxGeometry(w,h,d),steel);m.position.set(x,y,z);scene.add(m);return m}
+var FL=-H/2,SX=1.65,SZ=0.55;
+[-1,1].forEach(function(sx){[-1,1].forEach(function(sz){
+  bar(0.14,LIFT-0.05,0.14,sx*SX,FL+(LIFT-0.05)/2,sz*SZ);
+  bar(0.4,0.04,0.4,sx*SX,FL+0.02,sz*SZ);
+})});
+[-1,1].forEach(function(q){
+  bar(2*SX+0.14,0.1,0.12,0,FL+LIFT-0.05,q*SZ);
+  bar(0.12,0.1,2*SZ,q*SX,FL+LIFT-0.05,0);
+  bar(2*SX,0.07,0.07,0,FL+0.5,q*SZ);
+  bar(0.07,0.07,2*SZ,q*SX,FL+0.5,0);
+});
+
+// Round fiberglass pool with water (right side of the box)
+var PX=6.2,PR=3.0,PH=1.2,WL=0.95;
+var glass=new THREE.MeshStandardMaterial({color:0xe3edf5,roughness:0.25,metalness:0.05,side:THREE.DoubleSide});
+var poolWall=new THREE.Mesh(new THREE.CylinderGeometry(PR,PR*0.95,PH,64,1,true),glass);poolWall.position.set(PX,FL+PH/2,0);scene.add(poolWall);
+var rim=new THREE.Mesh(new THREE.TorusGeometry(PR,0.1,12,64),glass);rim.rotation.x=Math.PI/2;rim.position.set(PX,FL+PH,0);scene.add(rim);
+var poolBottom=new THREE.Mesh(new THREE.CircleGeometry(PR*0.95,64),std(0x2f7fa6));poolBottom.rotation.x=-Math.PI/2;poolBottom.position.set(PX,FL+0.02,0);scene.add(poolBottom);
+var water=new THREE.Mesh(new THREE.CircleGeometry(PR*0.985,64),new THREE.MeshStandardMaterial({color:0x3fb0e0,transparent:true,opacity:0.7,roughness:0.1,metalness:0.1}));
+water.rotation.x=-Math.PI/2;water.position.set(PX,FL+WL,0);scene.add(water);
+var ripples=[];
+for(var ri=0;ri<3;ri++){
+  var rpl=new THREE.Mesh(new THREE.RingGeometry(0.94,1,64),new THREE.MeshBasicMaterial({color:0xffffff,transparent:true,opacity:0,side:THREE.DoubleSide,depthWrite:false}));
+  rpl.rotation.x=-Math.PI/2;rpl.position.set(PX,FL+WL+0.01,0);scene.add(rpl);ripples.push(rpl);
+}
+// Freshwater prawns (Macrobrachium style: long blue claws, long antennae)
+var prawnBody=new THREE.MeshStandardMaterial({color:0xd69a62,roughness:0.5});
+var prawnClaw=new THREE.MeshStandardMaterial({color:0x2f6fd0,roughness:0.5});
+var prawnDark=new THREE.MeshBasicMaterial({color:0x111111});
+var sphG=new THREE.SphereGeometry(1,12,10),cylG=new THREE.CylinderGeometry(1,1,1,6);
+function ell(m,sx,sy,sz,x,y,z,parent){var e=new THREE.Mesh(sphG,m);e.scale.set(sx,sy,sz);e.position.set(x,y,z);parent.add(e);return e}
+function limb(x1,y1,z1,x2,y2,z2,r,m,parent){
+  var a=new THREE.Vector3(x1,y1,z1),b=new THREE.Vector3(x2,y2,z2),d=b.clone().sub(a),l=d.length();
+  var c=new THREE.Mesh(cylG,m);c.scale.set(r,l,r);c.position.copy(a).add(b).multiplyScalar(0.5);
+  c.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0),d.normalize());parent.add(c);
+}
+function makePrawn(){
+  var g=new THREE.Group(),ab=new THREE.Group();ab.position.set(-0.15,0,0);g.add(ab);
+  ell(prawnBody,0.24,0.13,0.14,0,0,0,g);
+  for(var i=0;i<5;i++){var r=0.115-i*0.012;ell(prawnBody,0.1,r,r,-0.08-i*0.1,0.02-0.005*i*i,0,ab)}
+  ell(prawnBody,0.09,0.012,0.12,-0.62,-0.07,0,ab);
+  [-1,1].forEach(function(s){
+    ell(prawnDark,0.03,0.03,0.03,0.2,0.1,s*0.07,g);
+    limb(0.22,0.07,s*0.04,0.8,0.18,s*0.3,0.008,prawnBody,g);
+    limb(0.18,-0.04,s*0.07,0.65,-0.05,s*0.22,0.02,prawnClaw,g);
+    ell(prawnClaw,0.09,0.03,0.04,0.7,-0.05,s*0.24,g);
+    for(var k=0;k<4;k++){var lx=0.1-0.06*k;limb(lx,-0.1,s*0.08,lx-0.03,-0.2,s*0.18,0.01,prawnBody,g)}
+  });
+  limb(0.2,0.09,0,0.4,0.16,0,0.015,prawnBody,g);
+  g.userData.ab=ab;return g;
+}
+var prawns=[];
+for(var pi=0;pi<7;pi++){
+  var pg=makePrawn();pg.scale.setScalar(0.8);scene.add(pg);
+  prawns.push({g:pg,r:0.6+pi*0.3,w:(pi%2?1:-1)*(0.12+0.015*pi),ph:pi*1.9});
+}
+function prawnXZ(p,t){var th=p.ph+p.w*t,r=p.r+0.18*Math.sin(t*0.5+p.ph);return [PX+r*Math.cos(th),r*Math.sin(th)]}
+function animatePrawns(t){
+  prawns.forEach(function(p){
+    var a=avoid(prawnXZ(p,t)),b=avoid(prawnXZ(p,t+0.1));
+    p.g.position.set(a[0],FL+0.2+0.02*Math.sin(t*3+p.ph),a[1]);
+    p.g.rotation.y=Math.atan2(-(b[1]-a[1]),b[0]-a[0]);
+    p.g.userData.ab.rotation.y=0.25*Math.sin(t*4+p.ph);
+  });
+}
+
+// Submersible water pump at the pool end of the blue tube
+var PUMP={x:4.7,z:0.7};
+var pumpMat=std(0x2f3b4d),pumpDark=std(0x10151b);
+var pumpBase=new THREE.Mesh(new THREE.CylinderGeometry(0.36,0.36,0.06,24),pumpDark);pumpBase.position.set(PUMP.x,-2.47,PUMP.z);scene.add(pumpBase);
+var pumpBody=new THREE.Mesh(new THREE.CylinderGeometry(0.3,0.3,0.44,28),pumpMat);pumpBody.position.set(PUMP.x,-2.22,PUMP.z);scene.add(pumpBody);
+[-2.38,-2.31,-2.24].forEach(function(y){var s=new THREE.Mesh(new THREE.TorusGeometry(0.3,0.018,8,28),pumpDark);s.rotation.x=Math.PI/2;s.position.set(PUMP.x,y,PUMP.z);scene.add(s)});
+var pumpTop=new THREE.Mesh(new THREE.CylinderGeometry(0.2,0.26,0.08,24),std(0x4a5870));pumpTop.position.set(PUMP.x,-2.0,PUMP.z);scene.add(pumpTop);
+var pumpCollar=new THREE.Mesh(new THREE.CylinderGeometry(0.15,0.15,0.1,16),std(0x3d7fd1));pumpCollar.position.set(PUMP.x,-1.97,PUMP.z);scene.add(pumpCollar);
+function pushOut(q,cx,cz,rad){var dx=q[0]-cx,dz=q[1]-cz,d=Math.hypot(dx,dz);if(d<rad){var k=rad/(d||0.001);q[0]=cx+dx*k;q[1]=cz+dz*k}}
+function avoid(q){pushOut(q,PUMP.x,PUMP.z,0.75);pushOut(q,4.22,1.84,0.5);pushOut(q,4.95,-0.7,0.45);return q}
+
+// Power wire: right side of the box -> over the pool rim -> pump motor
+var gland3=new THREE.Mesh(new THREE.CylinderGeometry(0.12,0.12,0.2,16),darkM);gland3.rotation.z=Math.PI/2;gland3.position.set(2.05,-1.9+LIFT,0);scene.add(gland3);
+var pwPts=[[2.15,-0.3,0],[2.7,-0.45,0.0],[3.0,-0.8,0.02],[3.2,-1.0,0.05],[3.6,-1.5,0.15],[4.0,-1.9,0.3],[4.3,-2.05,0.5],[4.5,-2.04,0.68]].map(function(p){return new THREE.Vector3(p[0],p[1],p[2])});
+scene.add(new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pwPts,false,'centripetal'),160,0.04,8,false),new THREE.MeshStandardMaterial({color:0xf0a030,roughness:0.5})));
+var pwEnd=new THREE.Mesh(new THREE.SphereGeometry(0.075,12,10),pumpDark);pwEnd.position.set(4.48,-2.04,0.69);scene.add(pwEnd);
+
+// Water temperature sensor: probe hangs from the pool rim, green signal wire back to the box
+var gland4=new THREE.Mesh(new THREE.CylinderGeometry(0.07,0.07,0.2,16),darkM);gland4.rotation.z=Math.PI/2;gland4.position.set(2.05,-0.65,0.45);scene.add(gland4);
+var senHead=new THREE.Mesh(new THREE.BoxGeometry(0.22,0.16,0.22),std(0x1a1f26));senHead.position.set(4.0,-1.12,2.04);scene.add(senHead);
+limb(4.0,-1.08,2.04,4.22,-1.08,1.84,0.035,steel,scene);
+limb(4.22,-1.08,1.84,4.22,-2.15,1.84,0.04,steel,scene);
+var senTip=new THREE.Mesh(new THREE.SphereGeometry(0.05,12,10),steel);senTip.position.set(4.22,-2.15,1.84);scene.add(senTip);
+var senPts=[[2.15,-0.65,0.45],[2.6,-0.85,0.9],[3.0,-1.0,1.4],[3.5,-1.1,1.9],[3.92,-1.08,2.08]].map(function(p){return new THREE.Vector3(p[0],p[1],p[2])});
+scene.add(new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(senPts,false,'centripetal'),100,0.03,8,false),new THREE.MeshStandardMaterial({color:0x3fcf6a,roughness:0.5})));
+
+// Prawn-proof mesh filters: pump intake (blue tube) and red return tube outlet
+var cageM=new THREE.MeshStandardMaterial({color:0xc4ccd6,metalness:0.7,roughness:0.35});
+function makeCage(r,len,bars,capEnd){
+  var g=new THREE.Group();
+  for(var i=0;i<bars;i++){var a=i/bars*Math.PI*2;var b=new THREE.Mesh(new THREE.CylinderGeometry(0.012,0.012,len,5),cageM);b.position.set(Math.cos(a)*r,0,Math.sin(a)*r);g.add(b)}
+  [-0.5,-0.17,0.17,0.5].forEach(function(f){var t=new THREE.Mesh(new THREE.TorusGeometry(r,0.015,6,28),cageM);t.rotation.x=Math.PI/2;t.position.y=f*len;g.add(t)});
+  if(capEnd){var c=new THREE.Mesh(new THREE.CylinderGeometry(r,r,0.03,20),cageM);c.position.y=len/2;g.add(c)}
+  return g;
+}
+var intakeHole=new THREE.Mesh(new THREE.CylinderGeometry(0.31,0.31,0.16,28),new THREE.MeshStandardMaterial({color:0x05070a,roughness:0.8}));
+intakeHole.position.set(PUMP.x,-2.34,PUMP.z);scene.add(intakeHole);
+var pumpCage=makeCage(0.36,0.2,18,false);pumpCage.position.set(PUMP.x,-2.34,PUMP.z);scene.add(pumpCage);
+var rOut=new THREE.Vector3(0.6,-0.35,0).normalize();
+var retCage=makeCage(0.2,0.3,14,true);
+retCage.position.set(4.8,-1.85,-0.7).addScaledVector(rOut,0.15);
+retCage.quaternion.setFromUnitVectors(new THREE.Vector3(0,1,0),rOut);scene.add(retCage);
+
+// Two water tubes: blue = pool to box (intake), red = box to pool (return). Open flanges under the box.
+function pipe(pts,color){
+  var m=new THREE.MeshStandardMaterial({color:color,roughness:0.35,metalness:0.1});
+  var v=pts.map(function(p){return new THREE.Vector3(p[0],p[1],p[2])});
+  scene.add(new THREE.Mesh(new THREE.TubeGeometry(new THREE.CatmullRomCurve3(v,false,'centripetal'),240,0.11,12,false),m));
+  var fl=new THREE.Mesh(new THREE.CylinderGeometry(0.17,0.17,0.07,20),m);fl.position.copy(v[v.length-1]);scene.add(fl);
+  var cap=new THREE.Mesh(new THREE.SphereGeometry(0.11,12,10),m);cap.position.copy(v[0]);scene.add(cap);
+}
+pipe([[4.7,-2.0,0.7],[4.1,-1.5,0.7],[3.6,-1.0,0.7],[3.2,-0.95,0.7],[2.95,-1.3,0.7],[2.85,-2.1,0.65],[2.8,-2.39,0.5],[2.3,-2.39,0.22],[1.4,-2.39,0.22],[0.8,-2.39,0.22],[0.45,-2.2,0.22],[0.45,-1.6,0.22],[0.45,-0.935,0.22]],0x3d7fd1);
+pipe([[4.8,-1.85,-0.7],[4.2,-1.5,-0.7],[3.6,-1.0,-0.7],[3.2,-0.95,-0.7],[2.95,-1.3,-0.7],[2.85,-2.1,-0.65],[2.8,-2.39,-0.5],[2.3,-2.39,-0.22],[1.0,-2.39,-0.22],[-0.1,-2.39,-0.22],[-0.45,-2.2,-0.22],[-0.45,-1.6,-0.22],[-0.45,-0.935,-0.22]],0xd9503f);
+
+function animatePool(){
+  var t=performance.now()/1000;
+  animatePrawns(t);
+  ripples.forEach(function(m,i){var f=(t*0.25+i/3)%1,s=0.15+f*PR*0.95;m.scale.set(s,s,1);m.material.opacity=(1-f)*0.35});
+}
+// Wall socket (left) + plug that can be pulled out and inserted
+var plugged=true,plugT=1,cableDirty=true;
+var wall=new THREE.Mesh(new THREE.BoxGeometry(2.0,3.4,0.3),std(0xb9c2cf));wall.position.set(-6.5,-H/2+1.7,0);scene.add(wall);
+var sockPlate=new THREE.Mesh(new THREE.BoxGeometry(1.1,1.1,0.06),std(0xf4f6f8));sockPlate.position.set(-6.5,-1.3,0.18);scene.add(sockPlate);
+[-0.17,0.17].forEach(function(dx){var h=new THREE.Mesh(new THREE.CircleGeometry(0.07,16),new THREE.MeshBasicMaterial({color:0x111418}));h.position.set(-6.5+dx,-1.3,0.211);scene.add(h)});
+var sl=tex(300,100,function(x,w,h){x.fillStyle='#1c2430';x.font='bold 40px system-ui,sans-serif';x.textAlign='center';x.textBaseline='middle';x.fillText('AC 220 V',w/2,h/2)});
+var slPlane=new THREE.Mesh(new THREE.PlaneGeometry(1.2,0.4),new THREE.MeshBasicMaterial({map:sl.tex,transparent:true}));slPlane.position.set(-6.5,-0.35,0.152);scene.add(slPlane);
+var plug=new THREE.Group();scene.add(plug);
+var pBody=new THREE.Mesh(new THREE.BoxGeometry(0.62,0.62,0.4),std(0xf2f2f2));pBody.position.z=0.2;plug.add(pBody);
+var pRelief=new THREE.Mesh(new THREE.CylinderGeometry(0.1,0.13,0.25,12),std(0xd98a20));pRelief.rotation.x=Math.PI/2;pRelief.position.z=0.52;plug.add(pRelief);
+var pinMat=new THREE.MeshStandardMaterial({color:0xcfd3d8,metalness:0.9,roughness:0.25});
+[-0.17,0.17].forEach(function(dx){var p=new THREE.Mesh(new THREE.CylinderGeometry(0.05,0.05,0.3,12),pinMat);p.rotation.x=Math.PI/2;p.position.set(dx,0,-0.15);plug.add(p)});
+function togglePlug(){plugged=!plugged;if(!plugged)buf='';drawDisplay();cableDirty=true}
+[pBody,pRelief,sockPlate].forEach(function(m){m.userData.action=togglePlug;pickables.push(m)});
+var gland2=new THREE.Mesh(new THREE.CylinderGeometry(0.12,0.12,0.2,16),darkM);gland2.rotation.z=Math.PI/2;gland2.position.set(-2.05,-1.9+LIFT,0);scene.add(gland2);
+var cableL=new THREE.Mesh(new THREE.BufferGeometry(),new THREE.MeshStandardMaterial({color:0xf0a030,roughness:0.5}));scene.add(cableL);
+function updatePlug(){
+  var tgt=plugged?1:0;
+  if(Math.abs(plugT-tgt)>0.0005){plugT+=(tgt-plugT)*0.1;if(Math.abs(plugT-tgt)<0.0005)plugT=tgt;cableDirty=true}
+  if(!cableDirty)return;cableDirty=false;
+  var u=1-plugT,drop=Math.max(0,(u-0.5)*2);
+  plug.position.set(-6.5+0.4*drop,-1.3-0.5*drop,0.21+1.6*Math.min(1,u*1.6));
+  plug.rotation.x=0.5*drop;
+  var e=new THREE.Vector3(0,0,0.65).applyEuler(plug.rotation).add(plug.position);
+  var g=new THREE.Vector3(-2.15,-1.9+LIFT,0);
+  var sag=Math.max(-2.44,Math.min(e.y,g.y)-0.8);
+  var pts=[e,new THREE.Vector3(e.x+0.1,e.y-0.25,e.z+0.25),new THREE.Vector3(e.x+(g.x-e.x)*0.5,sag,0.9),new THREE.Vector3(-2.9,g.y-0.6,0.2),g];
+  cableL.geometry.dispose();
+  cableL.geometry=new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts,false,'centripetal'),120,0.045,8,false);
+}
+
+// Thermostat simulation (sped up): heater is fully ON or fully OFF
+var tLast=performance.now(),dispTick=0;
+function simTemp(){
+  var now=performance.now(),dt=Math.min(0.1,(now-tLast)/1000);tLast=now;
+  var powered=on&&plugged;
+  if(!powered||setpoint===null)heater=false;
+  else if(heater&&curTemp>=setpoint)heater=false;
+  else if(!heater&&curTemp<setpoint-HYST)heater=true;
+  if(heater)curTemp+=HEAT_RATE*dt;
+  curTemp-=(curTemp-AMBIENT)*0.004*dt;
+  drawW=heater?Math.round(RATED+22*Math.sin(now/400)+9*Math.sin(now/130)):0;
+  dispTick+=dt;
+  if(dispTick>0.25){dispTick=0;drawDisplay()}
+}
+function animate(){
+  keys.forEach(function(k){k.userData.press*=0.85;k.position.z=k.userData.baseZ-k.userData.press*0.04});
+  lev.rotation.x+=(levTarget-lev.rotation.x)*0.2;updatePlug();animatePool();simTemp();
+}
+function pick(e){
+  var r=canvas.getBoundingClientRect();
+  var m=new THREE.Vector2(((e.clientX-r.left)/r.width)*2-1,-((e.clientY-r.top)/r.height)*2+1);
+  var rc=new THREE.Raycaster();rc.setFromCamera(m,camera);
+  var h=rc.intersectObjects(pickables,false);
+  if(h.length){var o=h[0].object;if(o.userData.press!==undefined)o.userData.press=1;o.userData.action()}
+}
+
+var floor=new THREE.Mesh(new THREE.CircleGeometry(10.5,48),new THREE.MeshBasicMaterial({color:0x000000,transparent:true,opacity:0.12}));
+floor.rotation.x=-Math.PI/2;floor.position.y=-H/2-0.01;floor.position.x=0.9;scene.add(floor);
+
+var yaw=0.25,pitch=0.3,dist=25,drag=false,lx=0,ly=0,sx=0,sy=0,auto=false;
+var tgt=new THREE.Vector3(TX,0,0),kd={},camLast=performance.now();
+addEventListener('keydown',function(e){
+  if(e.ctrlKey||e.metaKey||e.altKey)return;
+  var k=e.key.toLowerCase();
+  if(['w','a','s','d','q','e','shift'].indexOf(k)>-1){kd[k]=true;if(k!=='shift')e.preventDefault()}
+});
+addEventListener('keyup',function(e){kd[e.key.toLowerCase()]=false});
+addEventListener('blur',function(){kd={}});
+function moveCam(){
+  var now=performance.now(),dt=Math.min(0.1,(now-camLast)/1000);camLast=now;
+  var f=(kd.w?1:0)-(kd.s?1:0),r=(kd.d?1:0)-(kd.a?1:0),u=(kd.e?1:0)-(kd.q?1:0);
+  if(!f&&!r&&!u)return;
+  var sp=(kd.shift?14:6)*dt;
+  tgt.x=Math.max(-40,Math.min(40,tgt.x+(-Math.sin(yaw)*f+Math.cos(yaw)*r)*sp));
+  tgt.z=Math.max(-40,Math.min(40,tgt.z+(-Math.cos(yaw)*f-Math.sin(yaw)*r)*sp));
+  tgt.y=Math.max(-2,Math.min(10,tgt.y+u*sp));
+}
+canvas.addEventListener('pointerdown',function(e){drag=true;auto=false;lx=sx=e.clientX;ly=sy=e.clientY;canvas.setPointerCapture(e.pointerId);canvas.style.cursor='grabbing'});
+canvas.addEventListener('pointerup',function(e){drag=false;canvas.style.cursor='grab';if(Math.hypot(e.clientX-sx,e.clientY-sy)<6)pick(e)});
+canvas.addEventListener('pointermove',function(e){if(!drag)return;yaw-=(e.clientX-lx)*0.01;pitch=Math.max(-1.2,Math.min(1.2,pitch+(e.clientY-ly)*0.01));lx=e.clientX;ly=e.clientY});
+canvas.addEventListener('wheel',function(e){e.preventDefault();dist=Math.max(8,Math.min(30,dist+e.deltaY*0.01))},{passive:false});
+
+function resize(){var w=innerWidth,h=innerHeight;renderer.setSize(w,h,false);camera.aspect=w/h;camera.updateProjectionMatrix()}
+addEventListener('resize',resize);resize();
+
+(function loop(){
+  requestAnimationFrame(loop);
+  if(auto)yaw+=0.004;moveCam();animate();
+  camera.position.set(Math.sin(yaw)*Math.cos(pitch)*dist,Math.sin(pitch)*dist,Math.cos(yaw)*Math.cos(pitch)*dist);
+  camera.position.add(tgt);camera.lookAt(tgt);
+  renderer.render(scene,camera);
+})();
+})();
+</script>
+</body>
+</html>
