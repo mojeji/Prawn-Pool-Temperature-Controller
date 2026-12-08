@@ -299,7 +299,7 @@ function simTemp(){
   else if(heater&&curTemp>=setpoint)heater=false;
   else if(!heater&&curTemp<setpoint-HYST)heater=true;
   if(heater)curTemp+=HEAT_RATE*dt;
-  curTemp-=(curTemp-AMBIENT)*0.004*dt;
+  curTemp-=(curTemp-AMBIENT)*0.004*dt*10;
   drawW=heater?Math.round(RATED+22*Math.sin(now/400)+9*Math.sin(now/130)):0;
   dispTick+=dt;
   if(dispTick>0.25){dispTick=0;drawDisplay()}
